@@ -70,6 +70,51 @@ Each command:
 - Runs Rust tests first, then TypeScript tests
 - Is the recommended way to validate before opening a PR
 
+## Verification checklist
+
+Run these from a clean checkout before opening a PR. Each command should end
+with the output shown (exact counts vary by crate/version). Toolchain: Rust
+stable (`rustup update stable`), Node.js 18+, and pnpm (`npm i -g pnpm`). Run
+`pnpm install` once first so the pnpm commands work.
+
+```bash
+# Formatting -- must not reformat anything.
+cargo fmt --all -- --check
+# Expected: no output; exit code 0.
+
+# Lints -- warnings are treated as errors.
+cargo clippy --workspace -- -D warnings
+# Expected final line:
+#   Finished `dev` profile [unoptimized + debuginfo] target(s) in ...s
+
+# Rust test suite.
+cargo test --workspace
+# Expected: one `test result: ok.` line per crate, each ending
+#   `... passed; 0 failed; ...`
+
+# TypeScript/SDK lint.
+pnpm lint
+# Expected: exit code 0 with no lint errors.
+
+# Full test suite (Rust + TypeScript via Turborepo).
+pnpm test
+# Expected final summary:
+#   Tasks: <N> successful, <N> total
+#   ... Time: ...s
+# and exit code 0.
+```
+
+If a check fails:
+
+- `cargo fmt --all -- --check`: run `cargo fmt --all`, then commit the formatting.
+- `cargo clippy --workspace -- -D warnings`: fix the lint (or add a narrowly
+  scoped, justified `#[allow(...)]`) and re-run.
+- `cargo test --workspace`: read the failing assertion. If a Soroban snapshot
+  changed intentionally, update it with `UPDATE_EXPECT=true cargo test
+  --workspace` and commit the snapshot in the same PR.
+- `pnpm lint` / `pnpm test`: run from the repository root and make sure
+  `pnpm install` has completed. Rust runs first, then TypeScript.
+
 ## PR guidelines
 
 - Link the issue(s) in your PR description
