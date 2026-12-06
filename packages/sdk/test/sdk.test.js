@@ -251,3 +251,35 @@ test("a malformed simulation response is rejected", async () => {
     MalformedResponseError,
   );
 });
+
+test("issueVC rejects hashes that are not exactly 32 bytes", async () => {
+  const sdk = sdkWithSimulation(async () => {
+    throw new Error("RPC must not be called for invalid input");
+  });
+  const issuer = { publicKey: () => subjectAddress, sign: () => {} };
+
+  await assert.rejects(
+    sdk.issueVC(issuer, subjectAddress, Buffer.alloc(31)),
+    (err) => {
+      assert.ok(err instanceof SdkError);
+      assert.match(err.message, /exactly 32 bytes/);
+      return true;
+    },
+  );
+});
+
+test("revokeVC rejects hashes that are not exactly 32 bytes", async () => {
+  const sdk = sdkWithSimulation(async () => {
+    throw new Error("RPC must not be called for invalid input");
+  });
+  const issuer = { publicKey: () => subjectAddress, sign: () => {} };
+
+  await assert.rejects(
+    sdk.revokeVC(issuer, Buffer.alloc(33)),
+    (err) => {
+      assert.ok(err instanceof SdkError);
+      assert.match(err.message, /exactly 32 bytes/);
+      return true;
+    },
+  );
+});

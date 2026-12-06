@@ -167,6 +167,9 @@ export class EduchainAcademySDK {
     subjectAddress: string,
     vcHash: Uint8Array,
   ): Promise<string> {
+    if (!(vcHash instanceof Uint8Array) || vcHash.length !== 32) {
+      throw new SdkError("vcHash must be exactly 32 bytes (a SHA-256 digest)");
+    }
     const server = this.createServer();
     const contract = new Contract(this.config.identityOracleId);
 
@@ -196,6 +199,70 @@ export class EduchainAcademySDK {
           new Address(subjectAddress).toScVal(),
           hashScVal,
         ),
+      )
+      .setTimeout(30)
+      .build();
+
+    const sim = await this.simulate(server, tx);
+    this.checkSimulation(sim);
+
+    const preparedTx = (SorobanRpc.Api as any).assembleTransaction(tx, sim).build();
+    preparedTx.sign(issuerKeypair);
+
+    let response: any;
+    try {
+      response = await server.sendTransaction(preparedTx);
+    } catch (err) {
+      throw new NetworkError(err);
+    }
+
+    if (response.status !== "PENDING") {
+      throw new SdkError(
+        `Transaction submission failed: ${String(response.errorResult)}`,
+      );
+    }
+
+    return response.hash;
+  }
+
+  /**
+   * Revoke a previously issued verifiable credential.
+   *
+   * Submits a signed transaction to the revocation-registry contract. Requires
+   * the issuer keypair to authorize the operation.
+   *
+   * @param issuerKeypair - Stellar keypair of the credential issuer
+   * @param vcHash - SHA-256 hash of the verifiable credential (32 bytes)
+   * @returns Transaction hash on successful submission
+   */
+  async revokeVC(issuerKeypair: any, vcHash: Uint8Array): Promise<string> {
+    if (!(vcHash instanceof Uint8Array) || vcHash.length !== 32) {
+      throw new SdkError("vcHash must be exactly 32 bytes (a SHA-256 digest)");
+    }
+    const server = this.createServer();
+    const contract = new Contract(this.config.revocationRegistryId);
+
+    const publicKey =
+      issuerKeypair.publicKey instanceof Function
+        ? issuerKeypair.publicKey()
+        : issuerKeypair.publicKey;
+
+    let accountData: any;
+    try {
+      accountData = await server.getAccount(publicKey);
+    } catch (err) {
+      throw new NetworkError(err);
+    }
+    const sourceAccount = new Account(publicKey, accountData.sequence);
+
+    const hashScVal = nativeToScVal(new Uint8Array(vcHash), { type: "bytes" });
+
+    const tx = new TransactionBuilder(sourceAccount, {
+      fee: BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(
+        contract.call("revoke", new Address(publicKey).toScVal(), hashScVal),
       )
       .setTimeout(30)
       .build();

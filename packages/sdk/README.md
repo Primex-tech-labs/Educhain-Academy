@@ -51,6 +51,26 @@ const isValid = await sdk.verifyVC("G...", vcHash);
 
 `Buffer` is a subclass of `Uint8Array`, so passing a `Buffer` also works.
 
+### `issueVC(issuerKeypair, subjectAddress, vcHash): Promise<string>`
+
+Anchors a 32-byte credential hash for a subject on the identity-oracle contract
+and returns the transaction hash. The issuer keypair must be a registered issuer.
+
+```typescript
+const txHash = await sdk.issueVC(issuerKeypair, "G...", vcHash);
+```
+
+### `revokeVC(issuerKeypair, vcHash): Promise<string>`
+
+Revokes a previously issued credential via the revocation-registry contract and
+returns the transaction hash.
+
+```typescript
+const txHash = await sdk.revokeVC(issuerKeypair, vcHash);
+```
+
+Both methods throw `SdkError` if `vcHash` is not exactly 32 bytes.
+
 ## SDK status
 
 | Method                           | Status         |
@@ -60,7 +80,7 @@ const isValid = await sdk.verifyVC("G...", vcHash);
 | `isVerified(address)`            | ✅ Implemented |
 | `anchorDID(keypair, cid)`        | ✅ Implemented |
 | `issueVC(issuer, subject, hash)` | ✅ Implemented |
-| `revokeVC(issuer, hash)`         | 📋 Planned     |
+| `revokeVC(issuer, hash)`         | ✅ Implemented |
 
 ## Error handling
 
