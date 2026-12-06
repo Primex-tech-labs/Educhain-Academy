@@ -43,6 +43,10 @@ pub enum IdentityOracleError {
     InvalidCID = 4,
 }
 
+/// Hard cap on how many VC records a single `get_vc_history` page returns,
+/// bounding the size of each paginated read.
+pub const MAX_VC_HISTORY_LIMIT: u32 = 100;
+
 /// Returns true if the string starts with a supported IPFS CID prefix.
 /// Works on Soroban String by copying its bytes into a fixed buffer.
 fn has_valid_cid_prefix(s: &String) -> bool {
@@ -236,6 +240,37 @@ impl IdentityOracle {
         Self::get_total_vc_count(env, subject)
     }
 
+
+    /// Return a bounded, deterministic page of anchored VC records for `subject`.
+    ///
+    /// Records are returned in insertion order, starting at `start`, up to
+    /// `limit` entries (capped at [`MAX_VC_HISTORY_LIMIT`]). Out-of-range inputs
+    /// (for example `start` past the end, or `limit == 0`) return an empty
+    /// vector rather than panicking.
+    pub fn get_vc_history(env: Env, subject: Address, start: u32, limit: u32) -> Vec<VCRecord> {
+        let key = DataKey::VCAnchors(subject);
+        let anchors: Vec<VCRecord> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(&env));
+        let total = anchors.len();
+        let mut page = Vec::new(&env);
+        if start >= total || limit == 0 {
+            return page;
+        }
+        let end = start
+            .saturating_add(limit.min(MAX_VC_HISTORY_LIMIT))
+            .min(total);
+        let mut index = start;
+        while index < end {
+            if let Some(record) = anchors.get(index) {
+                page.push_back(record);
+            }
+            index += 1;
+        }
+        page
+    }
 
     pub fn verify_vc(env: Env, subject: Address, vc_hash: BytesN<32>) -> bool {
         let key = DataKey::VCAnchors(subject);
@@ -537,5 +572,80 @@ mod tests {
         let non_admin = Address::generate(&env);
         client.initialize(&admin);
         client.upgrade(&non_admin, &new_wasm_hash);
+    }
+
+    #[test]
+    fn test_vc_history_empty_subject() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, IdentityOracle);
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let _ = client.initialize(&admin);
+
+        let subject = Address::generate(&env);
+        assert_eq!(client.get_vc_history(&subject, &0, &10).len(), 0);
+    }
+
+    #[test]
+    fn test_vc_history_partial_pages() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, IdentityOracle);
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let _ = client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        let _ = client.register_issuer(&admin, &issuer);
+
+        let subject = Address::generate(&env);
+        for i in 1u8..=3 {
+            let vc_hash = BytesN::from_array(&env, &[i; 32]);
+            let _ = client.anchor_vc(&issuer, &subject, &vc_hash);
+        }
+
+        let first = client.get_vc_history(&subject, &0, &2);
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            first.get(0).unwrap().vc_hash,
+            BytesN::from_array(&env, &[1u8; 32])
+        );
+        assert_eq!(
+            first.get(1).unwrap().vc_hash,
+            BytesN::from_array(&env, &[2u8; 32])
+        );
+
+        let second = client.get_vc_history(&subject, &1, &2);
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            second.get(0).unwrap().vc_hash,
+            BytesN::from_array(&env, &[2u8; 32])
+        );
+        assert_eq!(
+            second.get(1).unwrap().vc_hash,
+            BytesN::from_array(&env, &[3u8; 32])
+        );
+    }
+
+    #[test]
+    fn test_vc_history_beyond_end_is_empty() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, IdentityOracle);
+        let client = IdentityOracleClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let _ = client.initialize(&admin);
+        let issuer = Address::generate(&env);
+        let _ = client.register_issuer(&admin, &issuer);
+
+        let subject = Address::generate(&env);
+        for i in 1u8..=2 {
+            let vc_hash = BytesN::from_array(&env, &[i; 32]);
+            let _ = client.anchor_vc(&issuer, &subject, &vc_hash);
+        }
+
+        assert_eq!(client.get_vc_history(&subject, &2, &10).len(), 0);
+        assert_eq!(client.get_vc_history(&subject, &50, &10).len(), 0);
+        assert_eq!(client.get_vc_history(&subject, &0, &0).len(), 0);
     }
 }
