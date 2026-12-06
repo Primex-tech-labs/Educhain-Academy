@@ -1,9 +1,9 @@
 {
   "network": "testnet",
-  "deployed_at": "2026-05-08T00:00:00Z",
+  "deployed_at": null,
   "contracts": {
-    "identity-oracle": "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-    "credit-oracle": "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-    "revocation-registry": "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+    "identity-oracle": null,
+    "credit-oracle": null,
+    "revocation-registry": null
   }
 }

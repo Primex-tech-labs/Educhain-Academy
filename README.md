@@ -151,13 +151,12 @@ Maintains an on-chain list of revoked credential hashes.
 
 ## Deployed contracts
 
-> **No public deployment yet.** This repository does not ship live testnet
-> addresses; the contract IDs are written per instance to
-> [`deployments.testnet.json`](deployments.testnet.json) after you deploy. The
-> `CXXXX…` values that appear in examples are placeholders. Run
-> `bash scripts/deploy.sh` to deploy your own instance; verified IDs will be
-> published in
-> [#26](https://github.com/Primex-tech-labs/Educhain-Academy/issues/26).
+> **No public deployment yet.** This repository ships no live testnet
+> addresses. [`deployments.testnet.json`](deployments.testnet.json) is a
+> template: `deployed_at` and every contract ID are `null` until you deploy.
+> Run `bash scripts/deploy.sh` to deploy your own instance; the script rewrites
+> that file with your real contract IDs and a timestamp. The `<...>` values in
+> the examples below are placeholders, not live deployments.
 
 ---
 
@@ -304,10 +303,9 @@ The `@educhain-academy/sdk` package provides a typed client for interacting with
 import { EduchainAcademySDK } from "@educhain-academy/sdk";
 
 const sdk = new EduchainAcademySDK({
-  identityOracleId: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-  creditOracleId: "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-  revocationRegistryId:
-    "CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+  identityOracleId: "<YOUR_IDENTITY_ORACLE_ID>",
+  creditOracleId: "<YOUR_CREDIT_ORACLE_ID>",
+  revocationRegistryId: "<YOUR_REVOCATION_REGISTRY_ID>",
   networkPassphrase: "Test SDF Network ; September 2015",
   rpcUrl: "https://soroban-testnet.stellar.org",
 });

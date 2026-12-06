@@ -56,8 +56,9 @@ address in their shell for registration.
 ### Use an existing deployment
 
 Ask the protocol administrator for the two initialized testnet contract IDs and
-approval to register your issuer public address. The `CXXX...` values in the
-README and [deployment file](../deployments.testnet.json) are placeholders.
+approval to register your issuer public address. The committed
+[deployment file](../deployments.testnet.json) leaves the contract IDs `null`
+until an instance is deployed, so never treat an example value as a live ID.
 
 ```bash
 read -r -p 'Identity Oracle testnet contract ID: ' IDENTITY_ID
