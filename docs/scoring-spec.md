@@ -6,11 +6,20 @@ The credit-oracle contract computes a score in the range **`MIN_SCORE` (300)–`
 
 ## Inputs
 
-| Input                           | Source                        | Storage key                   |
-| ------------------------------- | ----------------------------- | ----------------------------- |
-| `vc_count`                      | Feeder via `set_vc_count`     | `VcCount(subject)`            |
-| `volume_30d`                    | Feeder via `update_tx_stats`  | `TxStats(subject).volume_30d` |
-| `on_time_count` / `total_count` | Lender via `record_repayment` | `RepaymentRecord(subject)`    |
+| Input                           | Source                                             | Storage key                   |
+| ------------------------------- | -------------------------------------------------- | ----------------------------- |
+| `vc_count` (live mode)          | `identity-oracle::get_active_vc_count(subject)`    | `IdentityOracle` (instance)   |
+| `vc_count` (fallback / unset)   | Feeder via `set_vc_count`                          | `VcCount(subject)`            |
+| `volume_30d`                    | Feeder via `update_tx_stats`                       | `TxStats(subject).volume_30d` |
+| `on_time_count` / `total_count` | Lender via `record_repayment`                      | `RepaymentRecord(subject)`    |
+
+#### VC count resolution modes
+
+| `IdentityOracle` | `UseFeederFallback` | Source used by `compute_score` |
+| --- | --- | --- |
+| Unset (`None`) | `false` (default) or `true` | Feeder-cached `VcCount(subject)` |
+| Set (`Some(id)`) | `false` (default) | Live cross-contract `identity-oracle::get_active_vc_count(subject)` |
+| Set (`Some(id)`) | `true` | Feeder-cached `VcCount(subject)` |
 
 All inputs default to zero if never set. A subject with no history always scores exactly 300.
 
@@ -164,11 +173,17 @@ The feeder is responsible for keeping `TxStats` and `VcCount` current. If the fe
 
 ### All VCs revoked
 
-If a subject's VCs are all revoked in identity-oracle, `is_verified` returns `false`. However, the credit-oracle's `VcCount` cache is not automatically updated — it reflects whatever the feeder last submitted via `set_vc_count`.
+When `IdentityOracle` is configured via `set_identity_oracle(admin, identity_oracle_id)` and `UseFeederFallback` is `false` (the default), `compute_score(subject)` queries `identity-oracle::get_active_vc_count(subject)` cross-contract via `env.invoke_contract`. Revoking a credential via `mark_vc_revoked` is therefore reflected immediately on the next `compute_score` call with zero feeder sync lag.
 
-**Implication:** a lender should always check `is_verified` on identity-oracle independently of the skill score. A high score with `is_verified = false` indicates the feeder has not yet synced the revocation.
+When running in feeder-fallback mode (`set_use_feeder_fallback(admin, true)` or before `IdentityOracle` is configured), `compute_score` reads the feeder-cached `VcCount(subject)` key instead. In that fallback mode, a lender should also verify `is_verified` on `identity-oracle` if immediate revocation visibility is required.
 
-In the future cross-contract version, `compute_score` will call `get_active_vc_count` directly, eliminating this lag.
+### Cross-contract gas, trust model, and storage footprint
+
+Reading `get_active_vc_count` cross-contract adds one instance-storage read (`IdentityOracle`) on `credit-oracle`, one cross-contract host invocation, and one persistent-storage read on `identity-oracle`. The identity-oracle layout keeps every anchored record for a subject in a single persistent key, `VCAnchors(subject)`, holding `Vec<VCRecord>`: the call touches exactly one storage entry, but `get_active_vc_count` scans that vector in memory to count non-revoked records, so CPU work grows linearly `O(N)` with the subject's anchored VC count while the footprint key count stays constant.
+
+**Trust & failure model:** `IdentityOracle` is an admin-configured protocol contract (same trust boundary as `upgrade`) assumed to be read-only and non-reentrant. `set_identity_oracle(admin, id)` validates admin auth and rejects self-reference only; target-interface verification is intentionally deferred to runtime invocation, so a wrong-but-deployed contract ID is accepted at configuration time and surfaces as a failed `env.invoke_contract::<u32>` on the next `compute_score`. That failure is fail-closed: `compute_score` traps rather than silently serving a stale cached score, so scoring stays unavailable for affected subjects until an admin acts. Recovery is admin-gated and immediate once executed, via `set_identity_oracle(admin, valid_id)` or `set_use_feeder_fallback(admin, true)` (covered end to end by `test_misconfigured_identity_oracle_fails_closed_and_recovers_via_fallback`, including the live count overriding a stale feeder cache after re-pointing).
+
+**Enforced budget guarantees:** `test_cross_contract_compute_score_budget_bounds` (5 anchored VCs, `env.cost_estimate().budget().reset_default()`, `soroban-sdk 30.0.0` test harness) asserts the only cost figures this spec treats as guarantees: `delta_cpu <= 150,000`, `delta_mem <= 100,000`, `live_cpu <= 500,000`, and `live_mem <= 300,000`, where `delta_*` is live cross-contract minus feeder fallback. These are local test-harness regression bounds, not mainnet fee-schedule gas; operators can toggle `set_use_feeder_fallback(admin, true)` for an emergency rollback to cached feeder counts.
 
 ### Feeder not updated (inputs never set)
 

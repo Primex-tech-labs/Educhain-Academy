@@ -83,7 +83,11 @@ Computes and stores a skill score (300–850) for any subject address. It relies
 | `initialize(admin)`                                  | deployer | Sets admin and default scoring weights (40/30/30)  |
 | `register_feeder(admin, feeder)`                     | admin    | Whitelists a data feeder                           |
 | `register_lender(admin, lender)`                     | admin    | Whitelists a lender                                |
-| `set_vc_count(feeder, subject, count)`               | feeder   | Caches the subject's VC count from identity-oracle |
+| `set_vc_count(feeder, subject, count)`               | feeder   | Caches the subject's VC count (used when feeder fallback is active) |
+| `set_identity_oracle(admin, identity_oracle)`        | admin    | Configures the `identity-oracle` contract ID for live VC count reads |
+| `get_identity_oracle()`                              | anyone   | Returns the configured `identity-oracle` contract ID (`Option<Address>`) |
+| `set_use_feeder_fallback(admin, use_fallback)`       | admin    | Toggles fallback to cached feeder `VcCount` (`false` by default) |
+| `get_use_feeder_fallback()`                          | anyone   | Returns whether feeder fallback mode is enabled |
 | `update_tx_stats(feeder, subject, stats)`            | feeder   | Updates 30-day transaction volume and count        |
 | `record_repayment(lender, subject, amount, on_time)` | lender   | Records a repayment event                          |
 | `compute_score(subject)`                             | anyone   | Runs the scoring formula and persists the result   |
@@ -102,6 +106,8 @@ Computes and stores a skill score (300–850) for any subject address. It relies
 | `RepaymentRecord(Address)` | `RepaymentRecord` | Persistent — on-time and total repayment counts   |
 | `VcCount(Address)`         | `u32`             | Persistent — cached VC count from identity-oracle |
 | `Score(Address)`           | `ScoreRecord`     | Persistent — last computed score with metadata    |
+| `IdentityOracle`           | `Address`         | Instance storage — configured `identity-oracle` contract ID |
+| `UseFeederFallback`        | `bool`            | Instance storage — when `true`, use feeder-cached `VcCount` instead of cross-contract query |
 
 ---
 
@@ -130,9 +136,7 @@ A minimal, standalone registry that maps VC hashes to their revocation status. I
 
 ## Cross-contract interaction
 
-Currently, the VC count fed into credit-oracle is supplied off-chain by a trusted feeder that reads identity-oracle and calls `set_vc_count`. This is a deliberate design choice for the v1 protocol: it avoids cross-contract call overhead and keeps the scoring gas cost predictable.
-
-In a future version, credit-oracle will call identity-oracle directly:
+When `IdentityOracle` is configured on `credit-oracle` via `set_identity_oracle(admin, identity_oracle_id)` and `UseFeederFallback` is `false` (default), `compute_score(subject)` queries `identity-oracle` directly via `env.invoke_contract`:
 
 ```mermaid
 sequenceDiagram
@@ -148,7 +152,11 @@ sequenceDiagram
     CreditOracle-->>Caller: score: u32
 ```
 
-This will require credit-oracle to store the identity-oracle contract ID and use `env.invoke_contract`. The feeder role for VC count will be deprecated once this is live.
+Revocations recorded in `identity-oracle` (`mark_vc_revoked`) take effect immediately on the next `compute_score` invocation without waiting for off-chain feeder synchronization. The cached feeder path (`set_vc_count`) remains available behind the admin-controlled `UseFeederFallback` config flag (`set_use_feeder_fallback(admin, true)`) and is also used automatically if `IdentityOracle` has not yet been configured.
+
+**Trust & failure model:** `IdentityOracle` is an admin-trusted protocol contract (same trust boundary as `upgrade`) expected to expose a read-only, non-reentrant `get_active_vc_count(subject) -> u32`. `set_identity_oracle` checks admin auth and self-reference only: target-interface verification is deferred to runtime invocation, so a wrong-but-deployed contract ID is accepted at configuration time and traps the next `compute_score`. That is a deliberate fail-closed choice (no silent stale score), and recovery is admin-gated via `set_identity_oracle(admin, valid_id)` or `set_use_feeder_fallback(admin, true)`.
+
+**Resource footprint:** `test_cross_contract_compute_score_budget_bounds` (5 anchored VCs, `soroban-sdk 30.0.0` test harness, `budget().reset_default()`) enforces the documented cost guarantees: `delta_cpu <= 150,000`, `delta_mem <= 100,000` (live cross-contract minus feeder fallback), `live_cpu <= 500,000`, and `live_mem <= 300,000`. These are test-harness regression bounds, not mainnet fee-schedule gas. The live path reads one extra instance key (`IdentityOracle`) on `credit-oracle` and the single `VCAnchors(subject)` persistent entry on `identity-oracle`, which stores all of a subject's `VCRecord`s in one `Vec`; counting is an `O(N)` in-memory scan with an `O(1)` storage-key footprint. See [docs/scoring-spec.md](scoring-spec.md) for details.
 
 ---
 

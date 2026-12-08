@@ -272,4 +272,296 @@ mod tests {
             score_with_5_vcs
         );
     }
+
+    #[test]
+    fn test_cross_contract_compute_score_uses_live_active_vc_count() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let credit_id = env.register(CreditOracle, ());
+
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let credit = CreditOracleClient::new(&env, &credit_id);
+
+        let admin = soroban_sdk::Address::generate(&env);
+        identity.initialize(&admin);
+        credit.initialize(&admin);
+        credit.set_identity_oracle(&admin, &identity_id);
+
+        let issuer = soroban_sdk::Address::generate(&env);
+        identity.register_issuer(&admin, &issuer);
+
+        let subject = soroban_sdk::Address::generate(&env);
+
+        // With 0 VCs anchored and no feeder set_vc_count calls, base score is 300
+        let score_zero = credit.compute_score(&subject);
+        assert_eq!(score_zero, 300);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 0);
+
+        // Anchor 3 VCs directly in identity-oracle without touching credit-oracle's feeder cache
+        for i in 1u8..=3 {
+            let vc_hash = BytesN::from_array(&env, &[i; 32]);
+            identity.anchor_vc(&issuer, &subject, &vc_hash);
+        }
+
+        let score_three = credit.compute_score(&subject);
+        // 3 VCs -> vc_score=60, composite=(60*40)/100=24, score=300+24*550/100=432
+        assert_eq!(score_three, 432);
+        let record = credit.get_score(&subject).unwrap();
+        assert_eq!(record.vc_count, 3);
+        assert_eq!(record.score, 432);
+    }
+
+    #[test]
+    fn test_cross_contract_revocation_propagates_immediately_without_feeder() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let credit_id = env.register(CreditOracle, ());
+
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let credit = CreditOracleClient::new(&env, &credit_id);
+
+        let admin = soroban_sdk::Address::generate(&env);
+        identity.initialize(&admin);
+        credit.initialize(&admin);
+        credit.set_identity_oracle(&admin, &identity_id);
+
+        let issuer = soroban_sdk::Address::generate(&env);
+        let feeder = soroban_sdk::Address::generate(&env);
+        let lender = soroban_sdk::Address::generate(&env);
+        identity.register_issuer(&admin, &issuer);
+        credit.register_feeder(&admin, &feeder);
+        credit.register_lender(&admin, &lender);
+
+        let subject = soroban_sdk::Address::generate(&env);
+        // Deliberately populate stale feeder cache with 5 to prove live query takes precedence
+        credit.set_vc_count(&feeder, &subject, &5);
+        credit.update_tx_stats(
+            &feeder,
+            &subject,
+            &TxStats {
+                volume_30d: 500_000_000i128,
+                tx_count_30d: 10,
+                avg_counterparties: 3,
+            },
+        );
+        for _ in 0..5 {
+            credit.record_repayment(&lender, &subject, &100_000_000i128, &true);
+        }
+
+        // Anchor 3 VCs
+        let vc1 = BytesN::from_array(&env, &[11u8; 32]);
+        let vc2 = BytesN::from_array(&env, &[22u8; 32]);
+        let vc3 = BytesN::from_array(&env, &[33u8; 32]);
+        identity.anchor_vc(&issuer, &subject, &vc1);
+        identity.anchor_vc(&issuer, &subject, &vc2);
+        identity.anchor_vc(&issuer, &subject, &vc3);
+
+        let score_3_active = credit.compute_score(&subject);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 3);
+
+        // Revoke 2 VCs on identity-oracle (no feeder set_vc_count update!)
+        identity.mark_vc_revoked(&issuer, &subject, &vc1);
+        identity.mark_vc_revoked(&issuer, &subject, &vc2);
+        assert_eq!(identity.get_active_vc_count(&subject), 1);
+
+        let score_1_active = credit.compute_score(&subject);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 1);
+        assert!(
+            score_1_active < score_3_active,
+            "expected score after revoking 2 VCs ({}) < initial score ({})",
+            score_1_active,
+            score_3_active
+        );
+
+        // Revoke final VC -> active count drops to 0 and score drops further
+        identity.mark_vc_revoked(&issuer, &subject, &vc3);
+        assert!(!identity.is_verified(&subject));
+
+        let score_0_active = credit.compute_score(&subject);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 0);
+        assert!(
+            score_0_active < score_1_active,
+            "expected score after revoking all VCs ({}) < score with 1 VC ({})",
+            score_0_active,
+            score_1_active
+        );
+
+        // Symmetric precedence check: enabling fallback restores the cached feeder value (5)
+        credit.set_use_feeder_fallback(&admin, &true);
+        let score_cached_5 = credit.compute_score(&subject);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 5);
+        assert!(score_cached_5 > score_3_active);
+    }
+
+    #[test]
+    fn test_cross_contract_feeder_fallback_flag() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let credit_id = env.register(CreditOracle, ());
+
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let credit = CreditOracleClient::new(&env, &credit_id);
+
+        let admin = soroban_sdk::Address::generate(&env);
+        identity.initialize(&admin);
+        credit.initialize(&admin);
+        credit.set_identity_oracle(&admin, &identity_id);
+
+        let issuer = soroban_sdk::Address::generate(&env);
+        let feeder = soroban_sdk::Address::generate(&env);
+        identity.register_issuer(&admin, &issuer);
+        credit.register_feeder(&admin, &feeder);
+
+        let subject = soroban_sdk::Address::generate(&env);
+        let vc1 = BytesN::from_array(&env, &[1u8; 32]);
+        let vc2 = BytesN::from_array(&env, &[2u8; 32]);
+        let vc3 = BytesN::from_array(&env, &[3u8; 32]);
+        identity.anchor_vc(&issuer, &subject, &vc1);
+        identity.anchor_vc(&issuer, &subject, &vc2);
+        identity.anchor_vc(&issuer, &subject, &vc3);
+
+        // Feeder cache holds a different value (1) than live active VCs (3)
+        credit.set_vc_count(&feeder, &subject, &1);
+
+        // Default (use_feeder_fallback = false): reads live 3 VCs from identity-oracle
+        let live_score = credit.compute_score(&subject);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 3);
+
+        // Enable feeder fallback: reads cached 1 VC from credit-oracle storage
+        credit.set_use_feeder_fallback(&admin, &true);
+        let fallback_score = credit.compute_score(&subject);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 1);
+        assert!(fallback_score < live_score);
+
+        // Revoking live VCs does not affect score while fallback is enabled
+        identity.mark_vc_revoked(&issuer, &subject, &vc1);
+        identity.mark_vc_revoked(&issuer, &subject, &vc2);
+        identity.mark_vc_revoked(&issuer, &subject, &vc3);
+        let still_fallback_score = credit.compute_score(&subject);
+        assert_eq!(still_fallback_score, fallback_score);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 1);
+
+        // Disable feeder fallback: resumes live cross-contract reads (now 0 active VCs)
+        credit.set_use_feeder_fallback(&admin, &false);
+        let resumed_live_score = credit.compute_score(&subject);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 0);
+        assert_eq!(resumed_live_score, 300);
+    }
+
+    #[test]
+    fn test_cross_contract_compute_score_budget_bounds() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let identity_id = env.register(IdentityOracle, ());
+        let credit_id = env.register(CreditOracle, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let credit = CreditOracleClient::new(&env, &credit_id);
+
+        let admin = soroban_sdk::Address::generate(&env);
+        let issuer = soroban_sdk::Address::generate(&env);
+        let feeder = soroban_sdk::Address::generate(&env);
+        let subject = soroban_sdk::Address::generate(&env);
+
+        identity.initialize(&admin);
+        identity.register_issuer(&admin, &issuer);
+        credit.initialize(&admin);
+        credit.register_feeder(&admin, &feeder);
+        credit.set_identity_oracle(&admin, &identity_id);
+        credit.set_vc_count(&feeder, &subject, &5);
+
+        for i in 1u8..=5 {
+            let vc_hash = BytesN::from_array(&env, &[i; 32]);
+            identity.anchor_vc(&issuer, &subject, &vc_hash);
+        }
+
+        // Measure feeder-fallback path
+        credit.set_use_feeder_fallback(&admin, &true);
+        env.cost_estimate().budget().reset_default();
+        let score_fallback = credit.compute_score(&subject);
+        let fb_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let fb_mem = env.cost_estimate().budget().memory_bytes_cost();
+
+        // Measure live cross-contract path (5 anchored VCs)
+        credit.set_use_feeder_fallback(&admin, &false);
+        env.cost_estimate().budget().reset_default();
+        let score_live = credit.compute_score(&subject);
+        let live_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let live_mem = env.cost_estimate().budget().memory_bytes_cost();
+
+        assert_eq!(score_fallback, score_live);
+        assert!(live_cpu > fb_cpu);
+        assert!(live_mem > fb_mem);
+        // Guardrail upper bounds for cross-contract overhead (5 anchored VCs in test harness)
+        let delta_cpu = live_cpu - fb_cpu;
+        let delta_mem = live_mem - fb_mem;
+        assert!(
+            delta_cpu <= 150_000,
+            "unexpected cross-contract CPU delta: {}",
+            delta_cpu
+        );
+        assert!(
+            delta_mem <= 100_000,
+            "unexpected cross-contract memory delta: {}",
+            delta_mem
+        );
+        assert!(live_cpu <= 500_000);
+        assert!(live_mem <= 300_000);
+    }
+
+    #[test]
+    fn test_misconfigured_identity_oracle_fails_closed_and_recovers_via_fallback() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        // Point identity_oracle to RevocationRegistry, which does not expose get_active_vc_count
+        let wrong_contract_id = env.register(RevocationRegistry, ());
+        let credit_id = env.register(CreditOracle, ());
+        let credit = CreditOracleClient::new(&env, &credit_id);
+
+        let admin = soroban_sdk::Address::generate(&env);
+        let feeder = soroban_sdk::Address::generate(&env);
+        let subject = soroban_sdk::Address::generate(&env);
+
+        credit.initialize(&admin);
+        credit.register_feeder(&admin, &feeder);
+        credit.set_vc_count(&feeder, &subject, &2);
+        credit.set_identity_oracle(&admin, &wrong_contract_id);
+
+        // Live path fails closed rather than returning a silent stale score
+        assert!(credit.try_compute_score(&subject).is_err());
+
+        // Recovery 1: enabling feeder fallback serves the cached feeder count
+        credit.set_use_feeder_fallback(&admin, &true);
+        let recovered_score = credit.compute_score(&subject);
+        assert_eq!(credit.get_score(&subject).unwrap().vc_count, 2);
+        assert!(recovered_score > 300);
+
+        // Recovery 2: re-point at a valid identity-oracle and disable fallback.
+        // The live cross-contract count (3) must override the stale feeder cache (2).
+        let identity_id = env.register(IdentityOracle, ());
+        let identity = IdentityOracleClient::new(&env, &identity_id);
+        let issuer = soroban_sdk::Address::generate(&env);
+        identity.initialize(&admin);
+        identity.register_issuer(&admin, &issuer);
+        for i in 1u8..=3 {
+            identity.anchor_vc(&issuer, &subject, &BytesN::from_array(&env, &[i; 32]));
+        }
+        assert_eq!(identity.get_active_vc_count(&subject), 3);
+
+        credit.set_identity_oracle(&admin, &identity_id);
+        credit.set_use_feeder_fallback(&admin, &false);
+        credit.compute_score(&subject);
+        assert_eq!(
+            credit.get_score(&subject).unwrap().vc_count,
+            3,
+            "live cross-contract count must override the stale feeder cache"
+        );
+    }
 }
