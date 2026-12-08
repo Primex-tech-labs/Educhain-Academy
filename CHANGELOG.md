@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `credit-oracle`: store `identity-oracle` contract ID (`set_identity_oracle` / `get_identity_oracle`) and feeder fallback config flag (`set_use_feeder_fallback` / `get_use_feeder_fallback`) so `compute_score` reads live active VC counts via cross-contract `env.invoke_contract` (`get_active_vc_count`) while retaining the cached feeder path as an opt-in fallback
+- Cross-contract integration tests covering live VC scoring, immediate revocation propagation, feeder fallback toggling, and Soroban budget bounds
+- Documented cross-contract trust/failure model (deferred interface verification, fail-closed runtime trap, admin-gated recovery), `identity-oracle` storage layout, and test-enforced CPU/memory budget bounds in `docs/scoring-spec.md` and `docs/architecture.md`
+
 ## [0.1.0] - 2026-06-24
 
 ### Added

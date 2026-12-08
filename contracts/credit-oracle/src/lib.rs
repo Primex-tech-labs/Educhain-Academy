@@ -1,5 +1,8 @@
 #![no_std]
-use soroban_sdk::{contract, contractimpl, contracttype, contracterror, symbol_short, Address, BytesN, Env, Symbol};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, symbol_short, vec, Address, BytesN, Env,
+    IntoVal, Symbol, Val, Vec,
+};
 
 /// Storage keys for the credit oracle contract
 #[contracttype]
@@ -24,6 +27,10 @@ pub enum DataKey {
     PendingWeights,
     /// Ledger number when pending weights become effective
     PendingWeightsEffectiveLedger,
+    /// Configured identity-oracle contract ID for live active VC count reads
+    IdentityOracle,
+    /// Config flag: when true, use cached feeder VcCount instead of cross-contract query
+    UseFeederFallback,
 }
 
 /// Credit score record with metadata
@@ -98,6 +105,8 @@ pub enum CreditOracleError {
     LenderNotRegistered = 4,
     /// Weights are invalid (must sum to 100).
     InvalidWeights = 5,
+    /// Configured identity-oracle address is invalid (e.g., self-reference).
+    InvalidIdentityOracle = 6,
 }
 
 /// Minimum possible skill score (no history).
@@ -215,6 +224,76 @@ impl CreditOracle {
         Ok(())
     }
 
+    fn require_admin(env: &Env, admin: &Address) -> Result<(), CreditOracleError> {
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        if *admin != stored_admin {
+            return Err(CreditOracleError::NotAuthorized);
+        }
+        admin.require_auth();
+        Ok(())
+    }
+
+    /// Configure the identity-oracle contract ID used by `compute_score` to query live active VC counts.
+    ///
+    /// Trust assumption: `identity_oracle` must be an admin-trusted, read-only `identity-oracle`
+    /// contract implementing `get_active_vc_count(subject: Address) -> u32`. If misconfigured,
+    /// `compute_score` traps on invocation until the admin updates the address or enables
+    /// `set_use_feeder_fallback(admin, true)`.
+    pub fn set_identity_oracle(
+        env: Env,
+        admin: Address,
+        identity_oracle: Address,
+    ) -> Result<(), CreditOracleError> {
+        Self::require_admin(&env, &admin)?;
+        if identity_oracle == env.current_contract_address() {
+            return Err(CreditOracleError::InvalidIdentityOracle);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::IdentityOracle, &identity_oracle);
+        #[allow(deprecated)]
+        env.events()
+            .publish((symbol_short!("IdOrclSet"),), identity_oracle);
+        Ok(())
+    }
+
+    /// Return the configured identity-oracle contract ID, if set.
+    pub fn get_identity_oracle(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::IdentityOracle)
+    }
+
+    /// Enable or disable the cached feeder `VcCount` fallback in `compute_score`.
+    ///
+    /// When `false` (default) and `IdentityOracle` is configured, `compute_score` queries
+    /// `identity-oracle::get_active_vc_count(subject)` cross-contract. When `true` (or when
+    /// `IdentityOracle` is not configured), `compute_score` reads the feeder-cached `VcCount`.
+    pub fn set_use_feeder_fallback(
+        env: Env,
+        admin: Address,
+        use_fallback: bool,
+    ) -> Result<(), CreditOracleError> {
+        Self::require_admin(&env, &admin)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::UseFeederFallback, &use_fallback);
+        #[allow(deprecated)]
+        env.events()
+            .publish((symbol_short!("FdrFbSet"),), use_fallback);
+        Ok(())
+    }
+
+    /// Return whether `compute_score` is configured to fall back to the feeder-cached VC count.
+    pub fn get_use_feeder_fallback(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::UseFeederFallback)
+            .unwrap_or(false)
+    }
+
     /// Compute and store credit score for a user
     pub fn compute_score(env: Env, subject: Address) -> u32 {
         let tx_stats: TxStats = env.storage().persistent()
@@ -225,11 +304,38 @@ impl CreditOracle {
             .get(&DataKey::RepaymentRecord(subject.clone()))
             .unwrap_or(RepaymentRecord { on_time_count: 0, total_count: 0 });
 
-        let vc_count: u32 = env.storage().persistent()
-            .get(&DataKey::VcCount(subject.clone()))
-            .unwrap_or(0u32);
+        let use_feeder_fallback: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::UseFeederFallback)
+            .unwrap_or(false);
 
-        let vc_score = (vc_count * 20).min(100);
+        let vc_count: u32 = if !use_feeder_fallback {
+            if let Some(identity_oracle_id) = env
+                .storage()
+                .instance()
+                .get::<DataKey, Address>(&DataKey::IdentityOracle)
+            {
+                let args: Vec<Val> = vec![&env, subject.clone().into_val(&env)];
+                env.invoke_contract::<u32>(
+                    &identity_oracle_id,
+                    &Symbol::new(&env, "get_active_vc_count"),
+                    args,
+                )
+            } else {
+                env.storage()
+                    .persistent()
+                    .get(&DataKey::VcCount(subject.clone()))
+                    .unwrap_or(0u32)
+            }
+        } else {
+            env.storage()
+                .persistent()
+                .get(&DataKey::VcCount(subject.clone()))
+                .unwrap_or(0u32)
+        };
+
+        let vc_score = vc_count.saturating_mul(20).min(100);
         let tx_score = ((tx_stats.volume_30d / 100_000_000i128) as u32).min(100);
         let repay_score = (repayment.on_time_count * 10000)
             .checked_div(repayment.total_count)
@@ -668,6 +774,69 @@ mod tests {
         let non_admin = Address::generate(&env);
         client.initialize(&admin);
         client.upgrade(&non_admin, &new_wasm_hash);
+    }
+
+    #[test]
+    fn test_identity_oracle_config_and_admin_guard() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let non_admin = Address::generate(&env);
+        let oracle = Address::generate(&env);
+
+        client.initialize(&admin);
+        assert_eq!(client.get_identity_oracle(), None);
+        assert!(!client.get_use_feeder_fallback());
+
+        // Non-admin cannot configure identity-oracle or fallback flag
+        assert_eq!(
+            client.try_set_identity_oracle(&non_admin, &oracle),
+            Err(Ok(CreditOracleError::NotAuthorized))
+        );
+        assert_eq!(
+            client.try_set_use_feeder_fallback(&non_admin, &true),
+            Err(Ok(CreditOracleError::NotAuthorized))
+        );
+
+        // Self-reference is rejected
+        assert_eq!(
+            client.try_set_identity_oracle(&admin, &contract_id),
+            Err(Ok(CreditOracleError::InvalidIdentityOracle))
+        );
+
+        // Admin sets identity-oracle and toggles fallback flag
+        client.set_identity_oracle(&admin, &oracle);
+        assert_eq!(client.get_identity_oracle(), Some(oracle));
+
+        client.set_use_feeder_fallback(&admin, &true);
+        assert!(client.get_use_feeder_fallback());
+
+        client.set_use_feeder_fallback(&admin, &false);
+        assert!(!client.get_use_feeder_fallback());
+    }
+
+    #[test]
+    fn test_large_vc_count_saturates_without_overflow() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(CreditOracle, ());
+        let client = CreditOracleClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let feeder = Address::generate(&env);
+        let subject = Address::generate(&env);
+
+        client.initialize(&admin);
+        client.register_feeder(&admin, &feeder);
+        client.set_vc_count(&feeder, &subject, &u32::MAX);
+
+        // vc_score saturates at 100 -> composite = 40 -> score = 300 + 40 * 550 / 100 = 520
+        let score = client.compute_score(&subject);
+        assert_eq!(score, 520);
+        assert_eq!(client.get_score(&subject).unwrap().vc_count, u32::MAX);
     }
 }
 
