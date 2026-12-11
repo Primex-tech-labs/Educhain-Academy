@@ -1,6 +1,5 @@
 import {
   Contract,
-  SorobanRpc,
   TransactionBuilder,
   BASE_FEE,
   Account,
@@ -9,6 +8,17 @@ import {
   Address,
   xdr,
 } from "@stellar/stellar-sdk";
+import * as StellarSdkNamespace from "@stellar/stellar-sdk";
+
+/**
+ * Resolve the Soroban RPC namespace across stellar-sdk majors. Older releases
+ * export `SorobanRpc`; v13+ renamed it (to `rpc` / `Soroban`). Resolving at
+ * runtime keeps this SDK compatible across the supported version range.
+ */
+function sorobanRpc(): any {
+  const sdk: any = StellarSdkNamespace;
+  return sdk.rpc ?? sdk.Soroban ?? sdk.SorobanRpc;
+}
 
 export const MIN_SCORE = 300;
 export const MAX_SCORE = 850;
@@ -39,7 +49,7 @@ export type ServerFactory = (rpcUrl: string) => any;
 export class EduchainAcademySDK {
   constructor(
     private config: ProtocolConfig,
-    private serverFactory: ServerFactory = (url) => new SorobanRpc.Server(url),
+    private serverFactory: ServerFactory = (url) => new (sorobanRpc().Server)(url),
   ) {}
 
   private createServer(): any {
@@ -132,7 +142,7 @@ export class EduchainAcademySDK {
     const sim = await this.simulate(server, tx);
     this.checkSimulation(sim);
 
-    const preparedTx = (SorobanRpc.Api as any).assembleTransaction(tx, sim).build();
+    const preparedTx = (sorobanRpc().Api as any).assembleTransaction(tx, sim).build();
     preparedTx.sign(subjectKeypair);
 
     let response: any;
@@ -206,7 +216,7 @@ export class EduchainAcademySDK {
     const sim = await this.simulate(server, tx);
     this.checkSimulation(sim);
 
-    const preparedTx = (SorobanRpc.Api as any).assembleTransaction(tx, sim).build();
+    const preparedTx = (sorobanRpc().Api as any).assembleTransaction(tx, sim).build();
     preparedTx.sign(issuerKeypair);
 
     let response: any;
@@ -270,7 +280,7 @@ export class EduchainAcademySDK {
     const sim = await this.simulate(server, tx);
     this.checkSimulation(sim);
 
-    const preparedTx = (SorobanRpc.Api as any).assembleTransaction(tx, sim).build();
+    const preparedTx = (sorobanRpc().Api as any).assembleTransaction(tx, sim).build();
     preparedTx.sign(issuerKeypair);
 
     let response: any;
