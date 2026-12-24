@@ -20,6 +20,15 @@ function sorobanRpc(): any {
   return sdk.rpc ?? sdk.Soroban ?? sdk.SorobanRpc;
 }
 
+function assembleSorobanTx(tx: any, sim: any): any {
+  const rpcMod = sorobanRpc();
+  const assemble = rpcMod?.assembleTransaction ?? rpcMod?.Api?.assembleTransaction;
+  if (typeof assemble !== "function") {
+    throw new SdkError("Soroban RPC assembleTransaction helper is unavailable");
+  }
+  return assemble(tx, sim);
+}
+
 export const MIN_SCORE = 300;
 export const MAX_SCORE = 850;
 
@@ -142,7 +151,7 @@ export class EduchainAcademySDK {
     const sim = await this.simulate(server, tx);
     this.checkSimulation(sim);
 
-    const preparedTx = (sorobanRpc().Api as any).assembleTransaction(tx, sim).build();
+    const preparedTx = assembleSorobanTx(tx, sim).build();
     preparedTx.sign(subjectKeypair);
 
     let response: any;
@@ -216,7 +225,7 @@ export class EduchainAcademySDK {
     const sim = await this.simulate(server, tx);
     this.checkSimulation(sim);
 
-    const preparedTx = (sorobanRpc().Api as any).assembleTransaction(tx, sim).build();
+    const preparedTx = assembleSorobanTx(tx, sim).build();
     preparedTx.sign(issuerKeypair);
 
     let response: any;
@@ -280,7 +289,7 @@ export class EduchainAcademySDK {
     const sim = await this.simulate(server, tx);
     this.checkSimulation(sim);
 
-    const preparedTx = (sorobanRpc().Api as any).assembleTransaction(tx, sim).build();
+    const preparedTx = assembleSorobanTx(tx, sim).build();
     preparedTx.sign(issuerKeypair);
 
     let response: any;

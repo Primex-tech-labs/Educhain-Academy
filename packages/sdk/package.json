@@ -2,10 +2,15 @@
   "name": "@educhain-academy/sdk",
   "version": "0.1.0",
   "description": "TypeScript SDK for the Educhain Academy Protocol",
-  "main": "src/index.ts",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "educhain-cli": "./dist/cli.js"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "tsc -p tsconfig.json && node --test test/sdk.test.js"
+    "cli": "node dist/cli.js",
+    "test": "tsc -p tsconfig.json && node --test test/sdk.test.js test/cli.test.js"
   },
   "dependencies": {
     "@stellar/stellar-sdk": "^17.5.0"
