@@ -186,3 +186,21 @@ const sdk = new EduchainAcademySDK(config, () => ({
 ## Testnet contract addresses
 
 See [`deployments.testnet.json`](../../deployments.testnet.json) at the repo root.
+
+## Learner & Issuer CLI (`educhain-cli`)
+
+`@educhain-academy/sdk` ships a Testnet CLI exposing `did:create`, `vc:issue`, `vc:revoke`, and `score:read` with human-readable and `--json` output modes:
+
+```bash
+# Show usage and all flags
+node packages/sdk/dist/cli.js --help
+
+# Anchor a DID document CID (reads STELLAR_SECRET_KEY or --key; never logs secrets)
+STELLAR_SECRET_KEY="<your-testnet-seed>" \
+  node packages/sdk/dist/cli.js did:create --cid QmExampleCid --identity-oracle C... --json
+
+# Read a learner's on-chain Skill Score (no secret key required)
+node packages/sdk/dist/cli.js score:read --subject G... --credit-oracle C... --json
+```
+
+See [`docs/cli.md`](../../docs/cli.md) for the full command and flag reference.
