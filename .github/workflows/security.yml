@@ -59,7 +59,9 @@ jobs:
           cargo install cargo-audit --locked --quiet
           failed=0
           while IFS= read -r lock; do
+            lock_dir=$(dirname "$lock")
             echo "::group::cargo audit $lock"
+            (cd "$lock_dir" && cargo generate-lockfile --quiet)
             cargo audit --file "$lock" || failed=1
             echo "::endgroup::"
           done < <(find . -name Cargo.lock -not -path '*/node_modules/*')
