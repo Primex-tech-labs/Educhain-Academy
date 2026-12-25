@@ -283,3 +283,130 @@ test("revokeVC rejects hashes that are not exactly 32 bytes", async () => {
     },
   );
 });
+
+
+test("config allows omitting simAccount and rejects malformed contract IDs", () => {
+  const {
+    ValidationError,
+    DEFAULT_SIM_ACCOUNT,
+  } = require("../dist/index.js");
+  const cfg = makeConfig();
+  delete cfg.simAccount;
+  assert.ok(DEFAULT_SIM_ACCOUNT.startsWith("G"));
+  assert.doesNotThrow(() => new EduchainAcademySDK(cfg, () => ({})));
+
+  assert.throws(
+    () =>
+      new EduchainAcademySDK(
+        { ...makeConfig(), identityOracleId: "not-a-contract" },
+        () => ({}),
+      ),
+    ValidationError,
+  );
+});
+
+test("anchorDID, issueVC, registerIssuer, deregisterIssuer, markVCRevoked, revokeVC, batchRevokeVCs, and computeScore submit signed transactions", async () => {
+  const { SubmissionError, ValidationError } = require("../dist/index.js");
+  const signer = Keypair.random();
+  const target = Keypair.random().publicKey();
+  const calls = [];
+
+  const sdk = new EduchainAcademySDK(makeConfig(), () => ({
+    getAccount: async () => ({ sequence: "100" }),
+    simulateTransaction: async (tx) => {
+      calls.push(tx);
+      return { result: { retval: xdr.ScVal.scvVoid() } };
+    },
+    sendTransaction: async () => ({ status: "PENDING", hash: "tx_ok_hash" }),
+  }));
+
+  assert.equal(await sdk.anchorDID(signer, "ipfs://QmValidDidDocCid123"), "tx_ok_hash");
+  assert.equal(await sdk.registerIssuer(signer, target), "tx_ok_hash");
+  assert.equal(await sdk.deregisterIssuer(signer, target), "tx_ok_hash");
+  assert.equal(await sdk.issueVC(signer, target, Buffer.alloc(32, 7)), "tx_ok_hash");
+  assert.equal(await sdk.markVCRevoked(signer, target, Buffer.alloc(32, 7)), "tx_ok_hash");
+  assert.equal(await sdk.revokeVC(signer, Buffer.alloc(32, 7)), "tx_ok_hash");
+  assert.equal(
+    await sdk.batchRevokeVCs(signer, [Buffer.alloc(32, 1), Buffer.alloc(32, 2)]),
+    "tx_ok_hash",
+  );
+  assert.equal(await sdk.computeScore(signer, target), "tx_ok_hash");
+  assert.equal(calls.length, 8);
+
+  // Invalid DID CID prefix/length rejected with ValidationError before RPC
+  await assert.rejects(sdk.anchorDID(signer, "http://bad"), ValidationError);
+  await assert.rejects(sdk.anchorDID(signer, "Qm12"), ValidationError);
+  await assert.rejects(sdk.batchRevokeVCs(signer, []), ValidationError);
+
+  // Non-PENDING sendTransaction raises SubmissionError
+  const failingSdk = new EduchainAcademySDK(makeConfig(), () => ({
+    getAccount: async () => ({ sequence: "100" }),
+    simulateTransaction: async () => ({ result: { retval: xdr.ScVal.scvVoid() } }),
+    sendTransaction: async () => ({ status: "ERROR", errorResult: "tx_bad_auth" }),
+  }));
+  await assert.rejects(
+    failingSdk.revokeVC(signer, Buffer.alloc(32, 9)),
+    SubmissionError,
+  );
+});
+
+
+test("isRevoked, getVCCount, getActiveVCCount, getVCHistory, getScoringWeights, and ContractAuthError", async () => {
+  const {
+    Address,
+  } = require("@stellar/stellar-sdk");
+  const {
+    ContractAuthError,
+    ValidationError,
+  } = require("../dist/index.js");
+
+  assert.equal(
+    await sdkWithSimulation(success(nativeToScVal(true))).isRevoked(Buffer.alloc(32, 3)),
+    true,
+  );
+  assert.equal(
+    await sdkWithSimulation(success(nativeToScVal(5, { type: "u32" }))).getVCCount(subjectAddress),
+    5,
+  );
+  assert.equal(
+    await sdkWithSimulation(success(nativeToScVal(4, { type: "u32" }))).getActiveVCCount(subjectAddress),
+    4,
+  );
+
+  const issuerAddr = Keypair.random().publicKey();
+  const vcStruct = scMap([
+    ["vc_hash", nativeToScVal(Buffer.alloc(32, 0xab), { type: "bytes" })],
+    ["issuer", new Address(issuerAddr).toScVal()],
+    ["anchored_at", nativeToScVal(1700001234, { type: "u64" })],
+    ["revoked", nativeToScVal(false)],
+  ]);
+  const history = await sdkWithSimulation(
+    success(xdr.ScVal.scvVec([vcStruct])),
+  ).getVCHistory(subjectAddress, 0, 10);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].issuer, issuerAddr);
+  assert.equal(history[0].anchoredAt, 1700001234);
+  assert.equal(history[0].revoked, false);
+  assert.equal(history[0].vcHash.length, 32);
+
+  const weightsStruct = scMap([
+    ["vc_weight", nativeToScVal(40, { type: "u32" })],
+    ["tx_weight", nativeToScVal(30, { type: "u32" })],
+    ["repayment_weight", nativeToScVal(30, { type: "u32" })],
+  ]);
+  const weights = await sdkWithSimulation(success(weightsStruct)).getScoringWeights();
+  assert.deepEqual(weights, { vcWeight: 40, txWeight: 30, repaymentWeight: 30 });
+
+  await assert.rejects(
+    sdkWithSimulation(success(nativeToScVal(0, { type: "u32" }))).getVCHistory(subjectAddress, 0, 101),
+    ValidationError,
+  );
+  await assert.rejects(
+    sdkWithSimulation(success(nativeToScVal(true))).isVerified("INVALID_ADDR"),
+    ValidationError,
+  );
+  await assert.rejects(
+    sdkWithSimulation(async () => ({ error: "HostError: Error(Contract, #3) issuer not registered" })).getVCCount(subjectAddress),
+    ContractAuthError,
+  );
+});

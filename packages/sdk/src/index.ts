@@ -1,20 +1,48 @@
 import {
+  Account,
+  Address,
+  BASE_FEE,
   Contract,
   TransactionBuilder,
-  BASE_FEE,
-  Account,
-  scValToNative,
   nativeToScVal,
-  Address,
   xdr,
 } from "@stellar/stellar-sdk";
 import * as StellarSdkNamespace from "@stellar/stellar-sdk";
+import {
+  ContractAuthError,
+  EntryNotFoundError,
+  MalformedResponseError,
+  NetworkError,
+  ScoreNotComputedError,
+  SdkError,
+  SimulationError,
+  SubmissionError,
+  ValidationError,
+} from "./errors";
+import {
+  type ScoreRecord,
+  type ScoringWeights,
+  type VCRecord,
+  parseBoolean,
+  parseScoreRecord,
+  parseScoringWeights,
+  parseU32,
+  parseVCRecordList,
+} from "./parsers";
+import {
+  DEFAULT_SIM_ACCOUNT,
+  MAX_VC_HISTORY_LIMIT,
+  type ProtocolConfig,
+  type SignerKeypair,
+  validateAccountAddress,
+  validateDidCid,
+  validateHistoryPage,
+  validateProtocolConfig,
+  validateSigner,
+  validateVcHash,
+  validateVcHashBatch,
+} from "./validation";
 
-/**
- * Resolve the Soroban RPC namespace across stellar-sdk majors. Older releases
- * export `SorobanRpc`; v13+ renamed it (to `rpc` / `Soroban`). Resolving at
- * runtime keeps this SDK compatible across the supported version range.
- */
 function sorobanRpc(): any {
   const sdk: any = StellarSdkNamespace;
   return sdk.rpc ?? sdk.Soroban ?? sdk.SorobanRpc;
@@ -23,34 +51,37 @@ function sorobanRpc(): any {
 export const MIN_SCORE = 300;
 export const MAX_SCORE = 850;
 
-export interface ScoreRecord {
-  score: number;
-  lastUpdated: number;
-  vcCount: number;
-  repaymentRate: number;
-  txVolume30d: bigint;
-}
-
-export interface ProtocolConfig {
-  identityOracleId: string;
-  creditOracleId: string;
-  revocationRegistryId: string;
-  networkPassphrase: string;
-  rpcUrl: string;
-  simAccount: string;
-}
-
-/**
- * Factory used to create the Soroban RPC client. The default talks to
- * `config.rpcUrl`; tests can inject a deterministic fake instead.
- */
 export type ServerFactory = (rpcUrl: string) => any;
 
+export {
+  ContractAuthError,
+  DEFAULT_SIM_ACCOUNT,
+  EntryNotFoundError,
+  MAX_VC_HISTORY_LIMIT,
+  MalformedResponseError,
+  NetworkError,
+  type ProtocolConfig,
+  type ScoreRecord,
+  ScoreNotComputedError,
+  type ScoringWeights,
+  SdkError,
+  type SignerKeypair,
+  SimulationError,
+  SubmissionError,
+  type VCRecord,
+  ValidationError,
+};
+
 export class EduchainAcademySDK {
+  private readonly config: Required<ProtocolConfig>;
+
   constructor(
-    private config: ProtocolConfig,
-    private serverFactory: ServerFactory = (url) => new (sorobanRpc().Server)(url),
-  ) {}
+    config: ProtocolConfig,
+    private serverFactory: ServerFactory = (url) =>
+      new (sorobanRpc().Server)(url),
+  ) {
+    this.config = validateProtocolConfig(config);
+  }
 
   private createServer(): any {
     return this.serverFactory(this.config.rpcUrl);
@@ -64,27 +95,23 @@ export class EduchainAcademySDK {
     }
   }
 
-  /**
-   * Classify a simulation response. Soroban reports contract-level failures
-   * inside the response body (as `error`) rather than by rejecting, so we map
-   * those strings onto typed errors callers can branch on.
-   */
   private checkSimulation(sim: any, subjectAddress?: string): void {
     if (sim === null || typeof sim !== "object") {
       throw new MalformedResponseError("Simulation returned a non-object response");
     }
-
     if (typeof sim.error === "string") {
       const message = sim.error;
       if (subjectAddress !== undefined && /score not computed/i.test(message)) {
         throw new ScoreNotComputedError(subjectAddress);
+      }
+      if (/not authorized|unregistered|issuer not registered|Error\(Contract,\s*#(?:2|3)\)/i.test(message)) {
+        throw new ContractAuthError(message);
       }
       if (/not found|missing|does not exist|no entry|absent/i.test(message)) {
         throw new EntryNotFoundError(message);
       }
       throw new SimulationError(message);
     }
-
     if (sim.result === undefined) {
       throw new MalformedResponseError("Simulation returned unexpected response");
     }
@@ -98,446 +125,310 @@ export class EduchainAcademySDK {
     return retval;
   }
 
-  /**
-   * Anchor a DID document on-chain by storing its IPFS CID.
-   *
-   * Submits a signed transaction to the identity-oracle contract. Requires the subject
-   * keypair to authorize the operation.
-   *
-   * @param subjectKeypair - Stellar keypair of the subject (private + public key)
-   * @param didDocCid - IPFS CID of the DID document (e.g. "Qm...")
-   * @returns Transaction hash on successful submission
-   */
-  async anchorDID(subjectKeypair: any, didDocCid: string): Promise<string> {
+  private async readCall(contractId: string, method: string, args: xdr.ScVal[], subjectAddress?: string): Promise<xdr.ScVal> {
     const server = this.createServer();
-    const contract = new Contract(this.config.identityOracleId);
-
-    const publicKey =
-      subjectKeypair.publicKey instanceof Function
-        ? subjectKeypair.publicKey()
-        : subjectKeypair.publicKey;
-
-    let accountData: any;
-    try {
-      accountData = await server.getAccount(publicKey);
-    } catch (err) {
-      throw new NetworkError(err);
-    }
-    const sourceAccount = new Account(publicKey, accountData.sequence);
-
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
-      .addOperation(
-        contract.call(
-          "anchor_did",
-          new Address(publicKey).toScVal(),
-          nativeToScVal(didDocCid),
-        ),
-      )
-      .setTimeout(30)
-      .build();
-
-    const sim = await this.simulate(server, tx);
-    this.checkSimulation(sim);
-
-    const preparedTx = (sorobanRpc().Api as any).assembleTransaction(tx, sim).build();
-    preparedTx.sign(subjectKeypair);
-
-    let response: any;
-    try {
-      response = await server.sendTransaction(preparedTx);
-    } catch (err) {
-      throw new NetworkError(err);
-    }
-
-    if (response.status !== "PENDING") {
-      throw new SdkError(
-        `Transaction submission failed: ${String(response.errorResult)}`,
-      );
-    }
-
-    return response.hash;
-  }
-
-  /**
-   * Issue a verifiable credential by anchoring its hash on-chain.
-   *
-   * Submits a signed transaction to the identity-oracle contract. Requires the issuer
-   * keypair to authorize the operation. The issuer must be registered with the contract.
-   *
-   * @param issuerKeypair - Stellar keypair of the credential issuer
-   * @param subjectAddress - Stellar G... address of the credential subject
-   * @param vcHash - SHA-256 hash of the verifiable credential (Buffer or Uint8Array)
-   * @returns Transaction hash on successful submission
-   */
-  async issueVC(
-    issuerKeypair: any,
-    subjectAddress: string,
-    vcHash: Uint8Array,
-  ): Promise<string> {
-    if (!(vcHash instanceof Uint8Array) || vcHash.length !== 32) {
-      throw new SdkError("vcHash must be exactly 32 bytes (a SHA-256 digest)");
-    }
-    const server = this.createServer();
-    const contract = new Contract(this.config.identityOracleId);
-
-    const publicKey =
-      issuerKeypair.publicKey instanceof Function
-        ? issuerKeypair.publicKey()
-        : issuerKeypair.publicKey;
-
-    let accountData: any;
-    try {
-      accountData = await server.getAccount(publicKey);
-    } catch (err) {
-      throw new NetworkError(err);
-    }
-    const sourceAccount = new Account(publicKey, accountData.sequence);
-
-    const hashScVal = nativeToScVal(new Uint8Array(vcHash), { type: "bytes" });
-
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
-      .addOperation(
-        contract.call(
-          "anchor_vc",
-          new Address(publicKey).toScVal(),
-          new Address(subjectAddress).toScVal(),
-          hashScVal,
-        ),
-      )
-      .setTimeout(30)
-      .build();
-
-    const sim = await this.simulate(server, tx);
-    this.checkSimulation(sim);
-
-    const preparedTx = (sorobanRpc().Api as any).assembleTransaction(tx, sim).build();
-    preparedTx.sign(issuerKeypair);
-
-    let response: any;
-    try {
-      response = await server.sendTransaction(preparedTx);
-    } catch (err) {
-      throw new NetworkError(err);
-    }
-
-    if (response.status !== "PENDING") {
-      throw new SdkError(
-        `Transaction submission failed: ${String(response.errorResult)}`,
-      );
-    }
-
-    return response.hash;
-  }
-
-  /**
-   * Revoke a previously issued verifiable credential.
-   *
-   * Submits a signed transaction to the revocation-registry contract. Requires
-   * the issuer keypair to authorize the operation.
-   *
-   * @param issuerKeypair - Stellar keypair of the credential issuer
-   * @param vcHash - SHA-256 hash of the verifiable credential (32 bytes)
-   * @returns Transaction hash on successful submission
-   */
-  async revokeVC(issuerKeypair: any, vcHash: Uint8Array): Promise<string> {
-    if (!(vcHash instanceof Uint8Array) || vcHash.length !== 32) {
-      throw new SdkError("vcHash must be exactly 32 bytes (a SHA-256 digest)");
-    }
-    const server = this.createServer();
-    const contract = new Contract(this.config.revocationRegistryId);
-
-    const publicKey =
-      issuerKeypair.publicKey instanceof Function
-        ? issuerKeypair.publicKey()
-        : issuerKeypair.publicKey;
-
-    let accountData: any;
-    try {
-      accountData = await server.getAccount(publicKey);
-    } catch (err) {
-      throw new NetworkError(err);
-    }
-    const sourceAccount = new Account(publicKey, accountData.sequence);
-
-    const hashScVal = nativeToScVal(new Uint8Array(vcHash), { type: "bytes" });
-
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
-      .addOperation(
-        contract.call("revoke", new Address(publicKey).toScVal(), hashScVal),
-      )
-      .setTimeout(30)
-      .build();
-
-    const sim = await this.simulate(server, tx);
-    this.checkSimulation(sim);
-
-    const preparedTx = (sorobanRpc().Api as any).assembleTransaction(tx, sim).build();
-    preparedTx.sign(issuerKeypair);
-
-    let response: any;
-    try {
-      response = await server.sendTransaction(preparedTx);
-    } catch (err) {
-      throw new NetworkError(err);
-    }
-
-    if (response.status !== "PENDING") {
-      throw new SdkError(
-        `Transaction submission failed: ${String(response.errorResult)}`,
-      );
-    }
-
-    return response.hash;
-  }
-
-  /**
-   * Fetch the on-chain ScoreRecord for a subject address from the credit-oracle.
-   *
-   * Uses a read-only simulation (no signing required) against the configured RPC endpoint.
-   *
-   * @param subjectAddress - Stellar G... address of the subject
-   * @returns Parsed ScoreRecord
-   * @throws {ScoreNotComputedError} If the score has not been computed for this address
-   * @throws {EntryNotFoundError} If the RPC reports the score entry is missing
-   * @throws {MalformedResponseError} If the RPC response cannot be parsed
-   * @throws {NetworkError} If the RPC endpoint cannot be reached
-   */
-  async getScore(subjectAddress: string): Promise<ScoreRecord> {
-    const server = this.createServer();
-    const contract = new Contract(this.config.creditOracleId);
-
+    const contract = new Contract(contractId);
     const sourceAccount = new Account(this.config.simAccount, "0");
     const tx = new TransactionBuilder(sourceAccount, {
       fee: BASE_FEE,
       networkPassphrase: this.config.networkPassphrase,
     })
-      .addOperation(
-        contract.call("get_score", new Address(subjectAddress).toScVal()),
-      )
+      .addOperation(contract.call(method, ...args))
       .setTimeout(30)
       .build();
 
     const sim = await this.simulate(server, tx);
     this.checkSimulation(sim, subjectAddress);
-
-    return parseScoreRecord(this.simulationRetval(sim), subjectAddress);
+    return this.simulationRetval(sim);
   }
 
-  /**
-   * Verify that a specific VC hash is valid and not revoked for the given subject.
-   *
-   * Uses a read-only simulation against the identity-oracle contract.
-   *
-   * @param subjectAddress - Stellar G... address of the subject
-   * @param vcHash - SHA-256 hash of the credential (Buffer or Uint8Array)
-   * @returns true if the credential is valid and not revoked
-   */
-  async verifyVC(subjectAddress: string, vcHash: Uint8Array): Promise<boolean> {
-    if (vcHash.length !== 32) {
-      throw new SdkError("vcHash must be exactly 32 bytes");
-    }
-
+  private async writeCall(
+    contractId: string,
+    signerInput: unknown,
+    signerLabel: string,
+    method: string,
+    argsBuilder: (publicKey: string) => xdr.ScVal[],
+  ): Promise<string> {
+    const { publicKey, signer } = validateSigner(signerInput, signerLabel);
+    const args = argsBuilder(publicKey);
     const server = this.createServer();
-    const contract = new Contract(this.config.identityOracleId);
+    const contract = new Contract(contractId);
 
-    const sourceAccount = new Account(this.config.simAccount, "0");
-    const hashScVal = nativeToScVal(new Uint8Array(vcHash), { type: "bytes" });
+    let accountData: any;
+    try {
+      accountData = await server.getAccount(publicKey);
+    } catch (err) {
+      throw new NetworkError(err);
+    }
+    const sourceAccount = new Account(publicKey, String(accountData.sequence));
 
     const tx = new TransactionBuilder(sourceAccount, {
       fee: BASE_FEE,
       networkPassphrase: this.config.networkPassphrase,
     })
-      .addOperation(
-        contract.call(
-          "verify_vc",
-          new Address(subjectAddress).toScVal(),
-          hashScVal,
-        ),
-      )
+      .addOperation(contract.call(method, ...args))
       .setTimeout(30)
       .build();
 
     const sim = await this.simulate(server, tx);
     this.checkSimulation(sim);
 
-    const retval = this.simulationRetval(sim);
-    let result: unknown;
+    const rpcApi = sorobanRpc()?.Api;
+    const preparedTx = rpcApi?.assembleTransaction
+      ? rpcApi.assembleTransaction(tx, sim).build()
+      : tx;
+    preparedTx.sign(signer as any);
+
+    let response: any;
     try {
-      result = scValToNative(retval);
+      response = await server.sendTransaction(preparedTx);
     } catch (err) {
-      throw new MalformedResponseError("verify_vc returned an undecodable value");
+      throw new NetworkError(err);
     }
-
-    if (typeof result !== "boolean") {
-      throw new MalformedResponseError("verify_vc returned a non-boolean result");
-    }
-
-    return result;
-  }
-
-  /**
-   * Check if a subject address has at least one non-revoked verifiable credential.
-   *
-   * Uses a read-only simulation against the identity-oracle contract.
-   *
-   * @param subjectAddress - Stellar G... address of the subject
-   * @returns true if subject has at least one non-revoked credential
-   */
-  async isVerified(subjectAddress: string): Promise<boolean> {
-    const server = this.createServer();
-    const contract = new Contract(this.config.identityOracleId);
-
-    const sourceAccount = new Account(this.config.simAccount, "0");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
-      .addOperation(
-        contract.call("is_verified", new Address(subjectAddress).toScVal()),
-      )
-      .setTimeout(30)
-      .build();
-
-    const sim = await this.simulate(server, tx);
-    this.checkSimulation(sim);
-
-    const retval = this.simulationRetval(sim);
-    let result: unknown;
-    try {
-      result = scValToNative(retval);
-    } catch (err) {
-      throw new MalformedResponseError("is_verified returned an undecodable value");
-    }
-
-    if (typeof result !== "boolean") {
-      throw new MalformedResponseError("is_verified returned a non-boolean result");
-    }
-
-    return result;
-  }
-}
-
-/** Base class for every error raised by this SDK. */
-export class SdkError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = new.target.name;
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
-}
-
-/** The RPC endpoint could not be reached or returned a transport failure. */
-export class NetworkError extends SdkError {
-  readonly cause: unknown;
-
-  constructor(cause: unknown) {
-    super(
-      `Network request failed: ${
-        cause instanceof Error ? cause.message : String(cause)
-      }`,
-    );
-    this.cause = cause;
-  }
-}
-
-/** The contract call was simulated and rejected. */
-export class SimulationError extends SdkError {
-  constructor(detail: string) {
-    super(`Simulation failed: ${detail}`);
-  }
-}
-
-/** The contract reported that the requested on-chain entry does not exist. */
-export class EntryNotFoundError extends SimulationError {
-  constructor(detail: string) {
-    super(`on-chain entry not found: ${detail}`);
-  }
-}
-
-/** The RPC response did not match the shape the SDK expects. */
-export class MalformedResponseError extends SdkError {
-  constructor(detail: string) {
-    super(`Malformed RPC response: ${detail}`);
-  }
-}
-
-/** Thrown when get_score is called for an address that has no computed score yet. */
-export class ScoreNotComputedError extends SimulationError {
-  constructor(address: string) {
-    super(`score not computed for address: ${address}`);
-  }
-}
-
-function numericField(value: unknown, field: string): number {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) {
-    throw new MalformedResponseError(`${field} is not a finite number`);
-  }
-  return parsed;
-}
-
-/**
- * Parse a Soroban ScVal representing an Option<ScoreRecord>.
- * Returns the ScoreRecord if Some, throws ScoreNotComputedError if None.
- */
-function parseScoreRecord(scVal: xdr.ScVal, subjectAddress: string): ScoreRecord {
-  let native: unknown;
-  try {
-    native = scValToNative(scVal);
-  } catch (err) {
-    throw new MalformedResponseError("get_score returned an undecodable value");
-  }
-
-  // Option::None is represented as null/undefined by scValToNative.
-  if (native === null || native === undefined) {
-    throw new ScoreNotComputedError(subjectAddress);
-  }
-
-  if (typeof native !== "object" || Array.isArray(native)) {
-    throw new MalformedResponseError("get_score returned a non-struct value");
-  }
-
-  const raw = native as Record<string, unknown>;
-  const required = [
-    "score",
-    "last_updated",
-    "vc_count",
-    "repayment_rate",
-    "tx_volume_30d",
-  ];
-  for (const field of required) {
-    if (!Object.prototype.hasOwnProperty.call(raw, field)) {
-      throw new MalformedResponseError(
-        `get_score result is missing field: ${field}`,
+    if (!response || response.status !== "PENDING") {
+      throw new SubmissionError(
+        String(response?.status ?? "UNKNOWN"),
+        response?.errorResult ?? "missing errorResult",
       );
     }
+    return String(response.hash);
   }
 
-  let txVolume30d: bigint;
-  try {
-    txVolume30d = BigInt(raw["tx_volume_30d"] as any);
-  } catch (err) {
-    throw new MalformedResponseError(
-      "tx_volume_30d is not a bigint-compatible value",
+  /** Anchor a DID document on-chain by storing its validated IPFS CID. */
+  async anchorDID(subjectKeypair: SignerKeypair, didDocCid: string): Promise<string> {
+    const validatedCid = validateDidCid(didDocCid);
+    return this.writeCall(
+      this.config.identityOracleId,
+      subjectKeypair,
+      "subjectKeypair",
+      "anchor_did",
+      (pub) => [
+        new Address(pub).toScVal(),
+        nativeToScVal(validatedCid, { type: "string" }),
+      ],
     );
   }
 
-  return {
-    score: numericField(raw["score"], "score"),
-    lastUpdated: numericField(raw["last_updated"], "last_updated"),
-    vcCount: numericField(raw["vc_count"], "vc_count"),
-    repaymentRate: numericField(raw["repayment_rate"], "repayment_rate"),
-    txVolume30d,
-  };
+  /** Register a trusted credential issuer on the identity-oracle contract (admin only). */
+  async registerIssuer(adminKeypair: SignerKeypair, issuerAddress: string): Promise<string> {
+    validateAccountAddress(issuerAddress, "issuerAddress");
+    return this.writeCall(
+      this.config.identityOracleId,
+      adminKeypair,
+      "adminKeypair",
+      "register_issuer",
+      (adminPub) => [
+        new Address(adminPub).toScVal(),
+        new Address(issuerAddress).toScVal(),
+      ],
+    );
+  }
+
+  /** Deregister a trusted credential issuer on the identity-oracle contract (admin only). */
+  async deregisterIssuer(adminKeypair: SignerKeypair, issuerAddress: string): Promise<string> {
+    validateAccountAddress(issuerAddress, "issuerAddress");
+    return this.writeCall(
+      this.config.identityOracleId,
+      adminKeypair,
+      "adminKeypair",
+      "deregister_issuer",
+      (adminPub) => [
+        new Address(adminPub).toScVal(),
+        new Address(issuerAddress).toScVal(),
+      ],
+    );
+  }
+
+  /** Anchor a 32-byte verifiable credential SHA-256 hash on the identity-oracle contract. */
+  async issueVC(
+    issuerKeypair: SignerKeypair,
+    subjectAddress: string,
+    vcHash: Uint8Array,
+  ): Promise<string> {
+    validateAccountAddress(subjectAddress, "subjectAddress");
+    const hashBytes = validateVcHash(vcHash, "vcHash");
+    return this.writeCall(
+      this.config.identityOracleId,
+      issuerKeypair,
+      "issuerKeypair",
+      "anchor_vc",
+      (issuerPub) => [
+        new Address(issuerPub).toScVal(),
+        new Address(subjectAddress).toScVal(),
+        nativeToScVal(hashBytes, { type: "bytes" }),
+      ],
+    );
+  }
+
+  /** Mark a previously anchored VC as revoked on the identity-oracle contract. */
+  async markVCRevoked(
+    issuerKeypair: SignerKeypair,
+    subjectAddress: string,
+    vcHash: Uint8Array,
+  ): Promise<string> {
+    validateAccountAddress(subjectAddress, "subjectAddress");
+    const hashBytes = validateVcHash(vcHash, "vcHash");
+    return this.writeCall(
+      this.config.identityOracleId,
+      issuerKeypair,
+      "issuerKeypair",
+      "mark_vc_revoked",
+      (issuerPub) => [
+        new Address(issuerPub).toScVal(),
+        new Address(subjectAddress).toScVal(),
+        nativeToScVal(hashBytes, { type: "bytes" }),
+      ],
+    );
+  }
+
+  /** Revoke a single verifiable credential on the revocation-registry contract. */
+  async revokeVC(issuerKeypair: SignerKeypair, vcHash: Uint8Array): Promise<string> {
+    const hashBytes = validateVcHash(vcHash, "vcHash");
+    return this.writeCall(
+      this.config.revocationRegistryId,
+      issuerKeypair,
+      "issuerKeypair",
+      "revoke",
+      (issuerPub) => [
+        new Address(issuerPub).toScVal(),
+        nativeToScVal(hashBytes, { type: "bytes" }),
+      ],
+    );
+  }
+
+  /** Revoke multiple verifiable credentials in one transaction on revocation-registry. */
+  async batchRevokeVCs(
+    issuerKeypair: SignerKeypair,
+    vcHashes: Uint8Array[],
+  ): Promise<string> {
+    const hashes = validateVcHashBatch(vcHashes);
+    const vecScVal = xdr.ScVal.scvVec(
+      hashes.map((h) => nativeToScVal(h, { type: "bytes" })),
+    );
+    return this.writeCall(
+      this.config.revocationRegistryId,
+      issuerKeypair,
+      "issuerKeypair",
+      "batch_revoke",
+      (issuerPub) => [new Address(issuerPub).toScVal(), vecScVal],
+    );
+  }
+
+  /** Check whether a 32-byte credential hash is revoked in the revocation-registry. */
+  async isRevoked(vcHash: Uint8Array): Promise<boolean> {
+    const hashBytes = validateVcHash(vcHash, "vcHash");
+    const retval = await this.readCall(
+      this.config.revocationRegistryId,
+      "is_revoked",
+      [nativeToScVal(hashBytes, { type: "bytes" })],
+    );
+    return parseBoolean(retval, "is_revoked");
+  }
+
+  /** Verify that a specific VC hash is anchored and non-revoked for `subjectAddress`. */
+  async verifyVC(subjectAddress: string, vcHash: Uint8Array): Promise<boolean> {
+    validateAccountAddress(subjectAddress, "subjectAddress");
+    const hashBytes = validateVcHash(vcHash, "vcHash");
+    const retval = await this.readCall(
+      this.config.identityOracleId,
+      "verify_vc",
+      [
+        new Address(subjectAddress).toScVal(),
+        nativeToScVal(hashBytes, { type: "bytes" }),
+      ],
+    );
+    return parseBoolean(retval, "verify_vc");
+  }
+
+  /** Check whether `subjectAddress` holds at least one non-revoked credential. */
+  async isVerified(subjectAddress: string): Promise<boolean> {
+    validateAccountAddress(subjectAddress, "subjectAddress");
+    const retval = await this.readCall(
+      this.config.identityOracleId,
+      "is_verified",
+      [new Address(subjectAddress).toScVal()],
+    );
+    return parseBoolean(retval, "is_verified");
+  }
+
+  /** Return the total number of anchored VC records (including revoked) for `subjectAddress`. */
+  async getVCCount(subjectAddress: string): Promise<number> {
+    validateAccountAddress(subjectAddress, "subjectAddress");
+    const retval = await this.readCall(
+      this.config.identityOracleId,
+      "get_vc_count",
+      [new Address(subjectAddress).toScVal()],
+    );
+    return parseU32(retval, "get_vc_count");
+  }
+
+  /** Return the number of active (non-revoked) VC records for `subjectAddress`. */
+  async getActiveVCCount(subjectAddress: string): Promise<number> {
+    validateAccountAddress(subjectAddress, "subjectAddress");
+    const retval = await this.readCall(
+      this.config.identityOracleId,
+      "get_active_vc_count",
+      [new Address(subjectAddress).toScVal()],
+    );
+    return parseU32(retval, "get_active_vc_count");
+  }
+
+  /** Fetch a paginated list of anchored `VCRecord` entries for `subjectAddress`. */
+  async getVCHistory(
+    subjectAddress: string,
+    start = 0,
+    limit = 20,
+  ): Promise<VCRecord[]> {
+    validateAccountAddress(subjectAddress, "subjectAddress");
+    const page = validateHistoryPage(start, limit);
+    const retval = await this.readCall(
+      this.config.identityOracleId,
+      "get_vc_history",
+      [
+        new Address(subjectAddress).toScVal(),
+        nativeToScVal(page.start, { type: "u32" }),
+        nativeToScVal(page.limit, { type: "u32" }),
+      ],
+    );
+    return parseVCRecordList(retval);
+  }
+
+  /** Fetch the on-chain `ScoreRecord` for `subjectAddress` from the credit-oracle. */
+  async getScore(subjectAddress: string): Promise<ScoreRecord> {
+    validateAccountAddress(subjectAddress, "subjectAddress");
+    const retval = await this.readCall(
+      this.config.creditOracleId,
+      "get_score",
+      [new Address(subjectAddress).toScVal()],
+      subjectAddress,
+    );
+    return parseScoreRecord(retval, subjectAddress);
+  }
+
+  /** Trigger on-chain Skill Score computation and persistence on the credit-oracle. */
+  async computeScore(
+    callerKeypair: SignerKeypair,
+    subjectAddress: string,
+  ): Promise<string> {
+    validateAccountAddress(subjectAddress, "subjectAddress");
+    return this.writeCall(
+      this.config.creditOracleId,
+      callerKeypair,
+      "callerKeypair",
+      "compute_score",
+      () => [new Address(subjectAddress).toScVal()],
+    );
+  }
+
+  /** Fetch the active `ScoringWeights` from the credit-oracle contract. */
+  async getScoringWeights(): Promise<ScoringWeights> {
+    const retval = await this.readCall(
+      this.config.creditOracleId,
+      "get_scoring_weights",
+      [],
+    );
+    return parseScoringWeights(retval);
+  }
 }
 
 export default EduchainAcademySDK;
