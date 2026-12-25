@@ -69,18 +69,50 @@ returns the transaction hash.
 const txHash = await sdk.revokeVC(issuerKeypair, vcHash);
 ```
 
-Both methods throw `SdkError` if `vcHash` is not exactly 32 bytes.
+Both methods throw `ValidationError` (`instanceof SdkError`) if `vcHash` is not a 32-byte `Uint8Array`.
+
+### Additional DID, VC, Revocation & Credit-Oracle Methods
+
+```typescript
+// Anchor a learner DID document CID ("ipfs://...", "bafy...", or "Qm...")
+await sdk.anchorDID(learnerKeypair, "ipfs://QmLearnerDidDocCid");
+
+// Issuer management (admin only) & credential history queries
+await sdk.registerIssuer(adminKeypair, issuerAddress);
+const activeCount = await sdk.getActiveVCCount(learnerAddress);
+const totalCount = await sdk.getVCCount(learnerAddress);
+const page = await sdk.getVCHistory(learnerAddress, 0, 20);
+
+// Revocation across identity-oracle and revocation-registry
+await sdk.markVCRevoked(issuerKeypair, learnerAddress, vcHash);
+await sdk.batchRevokeVCs(issuerKeypair, [vcHash1, vcHash2]);
+const revoked = await sdk.isRevoked(vcHash1);
+
+// Credit-oracle score computation & active governance weights
+await sdk.computeScore(callerKeypair, learnerAddress);
+const weights = await sdk.getScoringWeights();
+```
 
 ## SDK status
 
-| Method                           | Status         |
-| -------------------------------- | -------------- |
-| `getScore(address)`              | ✅ Implemented |
-| `verifyVC(subject, hash)`        | ✅ Implemented |
-| `isVerified(address)`            | ✅ Implemented |
-| `anchorDID(keypair, cid)`        | ✅ Implemented |
-| `issueVC(issuer, subject, hash)` | ✅ Implemented |
-| `revokeVC(issuer, hash)`         | ✅ Implemented |
+| Method                                     | Contract              | Status         |
+| ------------------------------------------ | --------------------- | -------------- |
+| `anchorDID(subjectKeypair, didDocCid)`     | `identity-oracle`     | ✅ Implemented |
+| `registerIssuer(adminKeypair, issuer)`     | `identity-oracle`     | ✅ Implemented |
+| `deregisterIssuer(adminKeypair, issuer)`   | `identity-oracle`     | ✅ Implemented |
+| `issueVC(issuerKeypair, subject, hash)`    | `identity-oracle`     | ✅ Implemented |
+| `markVCRevoked(issuerKeypair, subj, hash)` | `identity-oracle`     | ✅ Implemented |
+| `verifyVC(subjectAddress, hash)`           | `identity-oracle`     | ✅ Implemented |
+| `isVerified(subjectAddress)`               | `identity-oracle`     | ✅ Implemented |
+| `getVCCount(subjectAddress)`               | `identity-oracle`     | ✅ Implemented |
+| `getActiveVCCount(subjectAddress)`         | `identity-oracle`     | ✅ Implemented |
+| `getVCHistory(subjectAddress, start, lim)` | `identity-oracle`     | ✅ Implemented |
+| `revokeVC(issuerKeypair, hash)`            | `revocation-registry` | ✅ Implemented |
+| `batchRevokeVCs(issuerKeypair, hashes)`    | `revocation-registry` | ✅ Implemented |
+| `isRevoked(hash)`                          | `revocation-registry` | ✅ Implemented |
+| `getScore(subjectAddress)`                 | `credit-oracle`       | ✅ Implemented |
+| `computeScore(callerKeypair, subject)`     | `credit-oracle`       | ✅ Implemented |
+| `getScoringWeights()`                      | `credit-oracle`       | ✅ Implemented |
 
 ## Error handling
 
@@ -122,6 +154,9 @@ try {
 | `SimulationError` | `SdkError` | Contract call was simulated and rejected | `Simulation failed: ...` | Inspect contract state; validate arguments |
 | `EntryNotFoundError` | `SimulationError` | RPC reports the entry is missing | `Simulation failed: on-chain entry not found: ...` | Confirm the contract is deployed and the key exists |
 | `ScoreNotComputedError` | `SimulationError` | `get_score` returned `None` or reported no score | `Simulation failed: score not computed for address: ...` | Prompt the subject to complete scoring |
+| `ValidationError` | `SdkError` | Invalid address, contract ID, CID, signer, hash length, or page range | `Invalid SDK input: ...` | Fix caller inputs before retrying |
+| `ContractAuthError` | `SimulationError` | Unauthorized caller or unregistered issuer | `Simulation failed: authorization rejected: ...` | Register issuer or sign with authorized admin/issuer |
+| `SubmissionError` | `SdkError` | `sendTransaction` returned non-`PENDING` status | `Transaction submission failed (...): ...` | Inspect `errorResult` XDR and retry if transient |
 | `MalformedResponseError` | `SdkError` | Response shape, field, or type was unexpected | `Malformed RPC response: ...` | Check RPC/SDK version compatibility; log the response |
 | `SdkError` | `Error` | Invalid arguments or transaction submission failure | Varies | Fix the call site; do not retry blindly |
 

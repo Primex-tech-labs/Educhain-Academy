@@ -317,14 +317,24 @@ console.log(score.score); // e.g. 612
 
 ### SDK status
 
-| Method                           | Status         |
-| -------------------------------- | -------------- |
-| `getScore(address)`              | ✅ Implemented |
-| `isVerified(address)`            | 🚧 Open        |
-| `anchorDID(keypair, cid)`        | 🚧 Open        |
-| `issueVC(issuer, subject, hash)` | 🚧 Open        |
-| `verifyVC(subject, hash)`        | ✅ Implemented |
-| `revokeVC(issuer, hash)`         | 📋 Planned     |
+| Method                                     | Status         |
+| ------------------------------------------ | -------------- |
+| `getScore(address)`                        | ✅ Implemented |
+| `computeScore(caller, address)`            | ✅ Implemented |
+| `getScoringWeights()`                      | ✅ Implemented |
+| `isVerified(address)`                      | ✅ Implemented |
+| `anchorDID(keypair, cid)`                  | ✅ Implemented |
+| `registerIssuer(admin, issuer)`            | ✅ Implemented |
+| `deregisterIssuer(admin, issuer)`          | ✅ Implemented |
+| `issueVC(issuer, subject, hash)`           | ✅ Implemented |
+| `verifyVC(subject, hash)`                  | ✅ Implemented |
+| `markVCRevoked(issuer, subject, hash)`     | ✅ Implemented |
+| `getVCCount(address)`                      | ✅ Implemented |
+| `getActiveVCCount(address)`                | ✅ Implemented |
+| `getVCHistory(address, start?, limit?)`    | ✅ Implemented |
+| `revokeVC(issuer, hash)`                   | ✅ Implemented |
+| `batchRevokeVCs(issuer, hashes)`           | ✅ Implemented |
+| `isRevoked(hash)`                          | ✅ Implemented |
 
 ---
 
@@ -335,7 +345,7 @@ console.log(score.score); // e.g. 612
 | identity-oracle         | ✅ Complete    | All functions implemented and tested |
 | credit-oracle           | ✅ Complete    | Scoring formula implemented & tested |
 | revocation-registry     | ✅ Complete    | Batch revocation supported           |
-| TypeScript SDK          | 🚧 In progress | `getScore` done, rest open           |
+| TypeScript SDK          | ✅ Complete    | DID, VC, revocation & scoring flows  |
 | CLI tool                | 📋 Planned     |                                      |
 | Cross-contract vc_count | 📋 Planned     |                                      |
 | ZK proof layer          | 📋 Research    | See [zk-research.md](docs/zk-research.md) |
