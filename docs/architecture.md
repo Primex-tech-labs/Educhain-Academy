@@ -33,7 +33,7 @@ graph TD
     FEEDER  -->|set_vc_count\nupdate_tx_stats| CR
     APP     -->|record_repayment| CR
     APP     -->|compute_score| CR
-get_active_vc_count| ID
+    APP     -->|get_active_vc_count| ID
 
     SDK     -->|getScore\nisVerified\nanchorDID\nissueVC| ID
     SDK     -->|getScore| CR
